@@ -55,10 +55,37 @@ pub(super) fn verify_focused_window_id(observation: &Observation, expected_id: &
     }
 }
 
+fn validate_url(target: &str) -> Result<(), ControlError> {
+    if target.trim().is_empty()
+        || target.trim().starts_with('-')
+        || target.contains(char::is_control)
+    {
+        return Err(ControlError::InvalidRequest("Invalid native target".into()));
+    }
+    if !Url::parse(target)
+        .is_ok_and(|url| matches!(url.scheme(), "https" | "http") && url.has_host())
+    {
+        return Err(ControlError::InvalidRequest(
+            "Expected an HTTP or HTTPS URL".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
     #[cfg(target_os = "windows")]
     if intent == "launch_app" {
         return crate::desktop::win32::launch_app(target)
+            .await
+            .map_err(|err| match err {
+                DesktopError::InvalidInput(msg) => ControlError::InvalidRequest(msg),
+                other => ControlError::from(other),
+            });
+    }
+    #[cfg(target_os = "windows")]
+    if intent == "open_url" {
+        validate_url(target)?;
+        return crate::desktop::win32::open_url(target)
             .await
             .map_err(|err| match err {
                 DesktopError::InvalidInput(msg) => ControlError::InvalidRequest(msg),
@@ -87,13 +114,8 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
     {
         return Err(ControlError::InvalidRequest("Invalid native target".into()));
     }
-    if intent == "open_url"
-        && !Url::parse(target)
-            .is_ok_and(|url| matches!(url.scheme(), "https" | "http") && url.has_host())
-    {
-        return Err(ControlError::InvalidRequest(
-            "Expected an HTTP or HTTPS URL".into(),
-        ));
+    if intent == "open_url" {
+        validate_url(target)?;
     }
     #[cfg(not(target_os = "windows"))]
     if intent == "launch_app" && target.contains(['/', '\\']) {
@@ -145,14 +167,9 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
                 "if (!(New-Object -ComObject WScript.Shell).AppActivate($env:DESKDIVE_FOCUS)) { exit 1 }",
             ]);
         } else {
-            command = Command::new("powershell.exe");
-            command.env_remove("PSModulePath");
-            command.env("DESKDIVE_URL", target).args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "try { Start-Process -FilePath $env:DESKDIVE_URL -ErrorAction Stop; exit 0 } catch { exit 1 }",
-            ]);
+            return Err(ControlError::InvalidRequest(
+                "Windows open_url routes directly through desktop::win32::open_url".into(),
+            ));
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -216,109 +233,18 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_focus_and_url_use_expected_native_commands() {
+    fn windows_focus_uses_powershell_and_open_url_routes_directly() {
         let focus = launcher("focus_window", "Notepad").unwrap();
-        assert_eq!(focus.as_std().get_program(), "powershell.exe");
-        let url = launcher("open_url", "https://example.org").unwrap();
-        let url_cmd = url.as_std();
-        assert_eq!(url_cmd.get_program(), "powershell.exe");
-        let url_envs: Vec<_> = url_cmd.get_envs().collect();
-        assert!(url_envs.contains(&(
-            std::ffi::OsStr::new("DESKDIVE_URL"),
-            Some(std::ffi::OsStr::new("https://example.org"))
-        )));
-        assert!(url_envs.contains(&(std::ffi::OsStr::new("PSModulePath"), None)));
+        let focus_cmd = focus.as_std();
+        assert_eq!(focus_cmd.get_program(), "powershell.exe");
+        let focus_envs: Vec<_> = focus_cmd.get_envs().collect();
+        assert!(focus_envs.contains(&(std::ffi::OsStr::new("PSModulePath"), None)));
+        assert!(validate_url("https://example.org/search?a=1&b=2").is_ok());
+        assert!(matches!(
+            launcher("open_url", "https://example.org"),
+            Err(ControlError::InvalidRequest(_))
+        ));
         assert!(crate::desktop::win32_plan::app_target(r#""C:\Tools\My App.exe""#).is_ok());
-    }
-
-    #[cfg(target_os = "windows")]
-    fn windows_open_url_invocation(command: &Command) -> (String, std::ffi::OsString) {
-        let std_cmd = command.as_std();
-        assert_eq!(std_cmd.get_program(), "powershell.exe");
-        let args: Vec<_> = std_cmd.get_args().collect();
-        let pos = args
-            .iter()
-            .position(|arg| *arg == "-Command")
-            .expect("missing -Command argument");
-        let script = args[pos + 1]
-            .to_str()
-            .expect("non-UTF-8 PowerShell script")
-            .to_owned();
-        let envs: Vec<_> = std_cmd.get_envs().collect();
-        assert!(envs.contains(&(std::ffi::OsStr::new("PSModulePath"), None)));
-        let url = envs
-            .iter()
-            .find_map(|(k, v)| (*k == std::ffi::OsStr::new("DESKDIVE_URL")).then_some(*v))
-            .flatten()
-            .expect("missing DESKDIVE_URL environment variable")
-            .to_os_string();
-        (script, url)
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_open_url_dispatches_and_preserves_query_separators() {
-        let target = "https://example.org/search?a=1&b=2";
-        let command = launcher("open_url", target).unwrap();
-        let (script, env_url) = windows_open_url_invocation(&command);
-        let dir = tempfile::tempdir().unwrap();
-        let capture = dir.path().join("captured-url.txt");
-        let wrapped = format!(
-            "function Start-Process {{ \
-                [CmdletBinding()] \
-                param([Parameter(Mandatory=$true)][string]$FilePath) \
-                if ($PSBoundParameters['ErrorAction'] -ne 'Stop') {{ throw 'expected -ErrorAction Stop' }} \
-                Set-Content -LiteralPath $env:DESKDIVE_CAPTURE -Value $FilePath -NoNewline \
-            }}; \
-            {script}"
-        );
-        let status = std::process::Command::new(command.as_std().get_program())
-            .env_remove("PSModulePath")
-            .env("DESKDIVE_URL", &env_url)
-            .env("DESKDIVE_CAPTURE", &capture)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "expected zero exit code, got {status}");
-        assert_eq!(std::fs::read_to_string(&capture).unwrap(), target);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_open_url_propagates_nonzero_exit_on_failure() {
-        let target = "https://example.org/fail?a=1&b=2";
-        let command = launcher("open_url", target).unwrap();
-        let (script, env_url) = windows_open_url_invocation(&command);
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("invoked.txt");
-        let wrapped = format!(
-            "function Start-Process {{ \
-                [CmdletBinding()] \
-                param([Parameter(Mandatory=$true)][string]$FilePath) \
-                if ($PSBoundParameters['ErrorAction'] -ne 'Stop') {{ throw 'expected -ErrorAction Stop' }} \
-                Set-Content -LiteralPath $env:DESKDIVE_CAPTURE -Value $FilePath -NoNewline; \
-                throw 'simulated Start-Process failure' \
-            }}; \
-            {script}"
-        );
-        let status = std::process::Command::new(command.as_std().get_program())
-            .env_remove("PSModulePath")
-            .env("DESKDIVE_URL", &env_url)
-            .env("DESKDIVE_CAPTURE", &marker)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(
-            !status.success(),
-            "expected nonzero exit code when Start-Process fails, got {status}"
-        );
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), target);
     }
 
     #[test]

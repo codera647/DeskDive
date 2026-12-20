@@ -1,6 +1,7 @@
 //! Resolve a literal application and let the Windows shell report launch status.
 //! The optional PowerShell helper only enumerates registered Start entries.
 use std::{
+    collections::HashMap,
     env,
     ffi::{OsStr, OsString, c_void},
     io,
@@ -12,15 +13,20 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use tokio::{process::Command, sync::OnceCell};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::{
-    DesktopError, backend,
+    DesktopError, backend, focus,
     win32_plan::{AppTarget, StartApp, app_target, executable, start_app, start_path},
 };
+use crate::desktop::focus::FocusCandidate;
+
+const LAUNCH_FOREGROUND_TIMEOUT: Duration = Duration::from_millis(500);
+const LAUNCH_FOREGROUND_POLL: Duration = Duration::from_millis(25);
 
 pub(super) struct Launcher {
     search: Vec<PathBuf>,
@@ -31,6 +37,7 @@ pub(super) struct Launcher {
 enum Destination {
     File(PathBuf),
     Start(String),
+    Url(String),
 }
 
 impl Launcher {
@@ -72,6 +79,15 @@ impl Launcher {
                 }
             }
         };
+        self.execute_and_focus(destination).await
+    }
+
+    pub(super) async fn open_url(&self, url: &str) -> Result<(), DesktopError> {
+        self.execute_and_focus(Destination::Url(url.to_owned()))
+            .await
+    }
+
+    async fn execute_and_focus(&self, destination: Destination) -> Result<(), DesktopError> {
         // Shell extensions and DDE can block. Do not leave a queued launch
         // behind if the controller cancelled while waiting for a worker.
         struct CancelOnDrop(Arc<AtomicBool>);
@@ -85,12 +101,122 @@ impl Launcher {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             if !tx.is_closed() && !cancelled.load(Ordering::Acquire) {
-                let _ = tx.send(shell_execute(destination, &cancelled));
+                let _ = tx.send(shell_execute_and_focus(destination, &cancelled));
             }
         });
-        rx.await
+        let fallback_title = rx
+            .await
             .map_err(|error| DesktopError::Backend(error.to_string()))?
-            .map_err(backend)
+            .map_err(backend)?;
+        // If Windows 11 foreground lock refused `SetForegroundWindow` from a
+        // background daemon, try the scoped `AppActivate` fallback on the exact
+        // launched/updated window title (best-effort; never fail a launch that
+        // ShellExecuteExW already accepted).
+        if let (Some(title), Some(powershell)) = (fallback_title, self.powershell.as_deref()) {
+            let _ = app_activate(powershell, &title).await;
+        }
+        Ok(())
+    }
+}
+
+async fn app_activate(powershell: &Path, title: &str) -> Result<(), DesktopError> {
+    let status = Command::new(powershell)
+        .env_remove("PSModulePath")
+        .env("DESKDIVE_FOCUS", title)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "if (!(New-Object -ComObject WScript.Shell).AppActivate($env:DESKDIVE_FOCUS)) { exit 1 }",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .map_err(backend)?;
+    if !status.success() {
+        return Err(DesktopError::Backend(format!("AppActivate: {status}")));
+    }
+    Ok(())
+}
+
+/// Pick the window most likely created or updated by a shell launch when
+/// Windows foreground lock kept it behind the active window:
+/// 1. Prefer a newly appeared visible top-level window.
+/// 2. Otherwise prefer an existing non-foreground window whose title changed
+///    (for example an already-running browser opening a new tab in the background).
+fn detect_launched_window(
+    before: &[FocusCandidate],
+    after: &[FocusCandidate],
+    before_foreground_id: Option<&str>,
+) -> Option<FocusCandidate> {
+    let before_titles: HashMap<&str, &str> = before
+        .iter()
+        .map(|window| (window.id.as_str(), window.title.as_str()))
+        .collect();
+
+    if let Some(created) = after
+        .iter()
+        .find(|window| !before_titles.contains_key(window.id.as_str()))
+    {
+        return Some(created.clone());
+    }
+
+    after
+        .iter()
+        .find(|window| {
+            before_foreground_id.is_none_or(|fg| !window.id.eq_ignore_ascii_case(fg))
+                && before_titles
+                    .get(window.id.as_str())
+                    .is_some_and(|prev| *prev != window.title)
+        })
+        .cloned()
+}
+
+fn shell_execute_and_focus(
+    destination: Destination,
+    cancelled: &AtomicBool,
+) -> io::Result<Option<String>> {
+    let before_fg = focus::foreground_window_id();
+    let before_windows = focus::enumerate_visible_windows().unwrap_or_default();
+
+    shell_execute(destination, cancelled)?;
+
+    let deadline = Instant::now() + LAUNCH_FOREGROUND_TIMEOUT;
+    let mut detected = None;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let current_fg = focus::foreground_window_id();
+        if current_fg.is_some() && current_fg != before_fg {
+            return Ok(None);
+        }
+        if let Ok(after_windows) = focus::enumerate_visible_windows()
+            && let Some(candidate) =
+                detect_launched_window(&before_windows, &after_windows, before_fg.as_deref())
+        {
+            detected = Some(candidate);
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(LAUNCH_FOREGROUND_POLL);
+    }
+
+    let Some(candidate) = detected else {
+        return Ok(None);
+    };
+    let Some(raw) = focus::parse_hwnd_id(&candidate.id) else {
+        return Ok(None);
+    };
+    match focus::activate_hwnd(raw, &candidate.id, cancelled) {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some(candidate.title)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -172,6 +298,11 @@ fn shell_execute(destination: Destination, cancelled: &AtomicBool) -> io::Result
     let name = match destination {
         Destination::File(path) => {
             let name = wide(path);
+            info.file = name.as_ptr();
+            name
+        }
+        Destination::Url(url) => {
+            let name = wide(url);
             info.file = name.as_ptr();
             name
         }
@@ -272,11 +403,63 @@ unsafe extern "system" {
 mod tests {
     use super::*;
 
+    fn candidate(id: &str, title: &str, app: &str) -> FocusCandidate {
+        FocusCandidate {
+            id: id.into(),
+            title: title.into(),
+            app: Some(app.into()),
+            class: None,
+        }
+    }
+
     #[test]
     fn shell_reports_failed_activation_for_a_missing_executable() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("Missing Application.exe");
         let error = shell_execute(Destination::File(missing), &AtomicBool::new(false)).unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error}");
+    }
+
+    #[test]
+    fn detect_launched_window_prefers_new_hwnd_over_title_changes() {
+        let before = vec![
+            candidate("0x100", "Terminal", "WindowsTerminal.exe"),
+            candidate("0x200", "New Tab - Google Chrome", "chrome.exe"),
+        ];
+        let after = vec![
+            candidate("0x100", "Terminal", "WindowsTerminal.exe"),
+            candidate("0x200", "YouTube - Google Chrome", "chrome.exe"),
+            candidate("0x300", "Notepad", "notepad.exe"),
+        ];
+        let picked = detect_launched_window(&before, &after, Some("0x100")).unwrap();
+        assert_eq!(picked.id, "0x300");
+    }
+
+    #[test]
+    fn detect_launched_window_finds_background_browser_whose_title_changed() {
+        let before = vec![
+            candidate("0x100", "Terminal", "WindowsTerminal.exe"),
+            candidate("0x200", "New Tab - Google Chrome", "chrome.exe"),
+        ];
+        let after = vec![
+            candidate("0x100", "Terminal", "WindowsTerminal.exe"),
+            candidate("0x200", "YouTube - Google Chrome", "chrome.exe"),
+        ];
+        let picked = detect_launched_window(&before, &after, Some("0x100")).unwrap();
+        assert_eq!(picked.id, "0x200");
+        assert_eq!(picked.title, "YouTube - Google Chrome");
+    }
+
+    #[test]
+    fn detect_launched_window_ignores_foreground_title_change_and_unchanged_windows() {
+        let before = vec![
+            candidate("0x100", "Terminal", "WindowsTerminal.exe"),
+            candidate("0x200", "New Tab - Google Chrome", "chrome.exe"),
+        ];
+        let after = vec![
+            candidate("0x100", "Terminal - busy", "WindowsTerminal.exe"),
+            candidate("0x200", "New Tab - Google Chrome", "chrome.exe"),
+        ];
+        assert!(detect_launched_window(&before, &after, Some("0x100")).is_none());
     }
 }

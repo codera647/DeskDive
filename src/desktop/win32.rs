@@ -79,6 +79,11 @@ impl Win32Desktop {
     pub async fn launch_app(&self, target: &str) -> Result<(), DesktopError> {
         self.launcher.launch(target).await
     }
+
+    /// Open one validated HTTP/HTTPS URL directly via `ShellExecuteExW`.
+    pub async fn open_url(&self, target: &str) -> Result<(), DesktopError> {
+        self.launcher.open_url(target).await
+    }
 }
 
 static APP_LAUNCHER: OnceLock<launcher::Launcher> = OnceLock::new();
@@ -88,6 +93,14 @@ pub async fn launch_app(target: &str) -> Result<(), DesktopError> {
     APP_LAUNCHER
         .get_or_init(launcher::Launcher::discover)
         .launch(target)
+        .await
+}
+
+/// Open one validated HTTP/HTTPS URL on Windows directly via `ShellExecuteExW`.
+pub async fn open_url(target: &str) -> Result<(), DesktopError> {
+    APP_LAUNCHER
+        .get_or_init(launcher::Launcher::discover)
+        .open_url(target)
         .await
 }
 

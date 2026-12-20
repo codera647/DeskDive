@@ -71,7 +71,12 @@ fn window_process_name(hwnd: HWND) -> Option<String> {
     executable_basename(&full_path)
 }
 
-fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
+pub(super) fn foreground_window_id() -> Option<String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_null()).then(|| format!("{hwnd:p}"))
+}
+
+pub(super) fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
             if IsWindowVisible(hwnd) == 0 || is_window_cloaked(hwnd) {
@@ -114,7 +119,7 @@ fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
     Ok(out)
 }
 
-fn parse_hwnd_id(id: &str) -> Option<usize> {
+pub(super) fn parse_hwnd_id(id: &str) -> Option<usize> {
     let trimmed = id.trim();
     let value = if let Some(hex) = trimmed
         .strip_prefix("0x")
@@ -127,7 +132,7 @@ fn parse_hwnd_id(id: &str) -> Option<usize> {
     (value != 0).then_some(value)
 }
 
-fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, DesktopError> {
+pub(super) fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, DesktopError> {
     let hwnd = raw as HWND;
     if cancelled.load(Ordering::Acquire) {
         return Err(DesktopError::Cancelled);
