@@ -218,6 +218,18 @@ pub fn public_probe_url(profile: &crate::models::ProfileConfig) -> Result<Url, M
     Ok(url)
 }
 
+fn ollama_catalog_url(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    let ollama_path = ["/api/chat", "/api/tags"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+        || (url.port() == Some(11434) && (path.is_empty() || path.ends_with("/api")));
+    ollama_path.then(|| models_url(url, Some("ollama")))
+}
+
 // Resolve once and pin a single address. Neither redirects nor the HTTP client's
 // protocol retries may turn a failed attempt into a successful diagnostic.
 pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
@@ -232,13 +244,7 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     {
         return Err(Endpoint);
     }
-    let path = url.path().trim_end_matches('/');
-    let catalog = (matches!(url.scheme(), "http" | "https")
-        && (url.port() == Some(11434)
-            || ["/api", "/api/chat", "/api/tags"]
-                .iter()
-                .any(|suffix| path.ends_with(suffix))))
-    .then(|| models_url(url, Some("ollama")));
+    let catalog = ollama_catalog_url(url);
     let url = catalog.as_ref().unwrap_or(url);
     let host = url.host_str().ok_or(Endpoint)?.trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(Endpoint)?;
@@ -601,6 +607,100 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn non_ollama_api_prefix_does_not_probe_ollama_tags_and_uses_normal_fallbacks() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        for (ok_path, expected) in [
+            ("/proxy/api/tags", Err(ProbeFailure::Status(404))),
+            ("/proxy/api/", Ok(())),
+            ("/proxy/models", Ok(())),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = ProviderConfig {
+                kind: "openai-compat".into(),
+                endpoint: Some(format!(
+                    "http://{}/proxy/api/",
+                    listener.local_addr().unwrap()
+                )),
+                model: Some("selected".into()),
+                ..Default::default()
+            };
+            let url = public_probe_url(&provider.profile()).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0; 2048];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let status = if path == ok_path {
+                        "200 OK"
+                    } else {
+                        "404 Not Found"
+                    };
+                    let _ = tx.send(path);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            });
+            let result = probe(&url).await;
+            server.abort();
+            let mut seen = Vec::new();
+            while let Ok(path) = rx.try_recv() {
+                seen.push(path);
+            }
+            assert_eq!(result, expected, "ok_path={ok_path}, seen={seen:?}");
+            assert!(
+                !seen.iter().any(|p| p == "/proxy/api/tags"),
+                "unexpected /api/tags probe for non-Ollama endpoint: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ollama_catalog_heuristic_skips_non_ollama_routes_on_default_port() {
+        for raw in [
+            "http://127.0.0.1:11434/v1",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://127.0.0.1:18761/proxy/api",
+            "http://127.0.0.1:18761/proxy/api/",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(ollama_catalog_url(&url), None, "{raw}");
+        }
+        for (raw, expected_path) in [
+            ("http://127.0.0.1:11434", "/api/tags"),
+            ("http://127.0.0.1:11434/", "/api/tags"),
+            ("http://127.0.0.1:11434/api", "/api/tags"),
+            ("http://127.0.0.1:11434/api/", "/api/tags"),
+            ("http://127.0.0.1:18761/proxy/api/chat", "/proxy/api/tags"),
+            ("http://127.0.0.1:18761/proxy/api/tags", "/proxy/api/tags"),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                ollama_catalog_url(&url).as_ref().map(Url::path),
+                Some(expected_path),
+                "{raw}"
+            );
+        }
     }
 
     #[tokio::test]
