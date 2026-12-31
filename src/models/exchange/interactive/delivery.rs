@@ -155,19 +155,26 @@ impl Session {
             return None;
         }
         let current = self.snapshot()?;
-        if current.response != *active
-            || Some(current.surface) != self.surface
-            || current.deadline? <= Instant::now()
-        {
+        let deadline = current.deadline?;
+        let limit = self
+            .visual
+            .as_ref()
+            .map_or(deadline, |wait| deadline.min(wait.deadline));
+        let now = Instant::now();
+        if current.response != *active || Some(current.surface) != self.surface || limit <= now {
             return None;
         }
         // A slow upload can own one frame and one replaceable successor.
         // Neither changes the local sampling clock.
-        if self.visual.is_none() {
-            self.capture.request(CapturePriority::Inference);
+        match self.visual.as_ref().map(|wait| &wait.target) {
+            None => self.capture.request(CapturePriority::Inference),
+            Some(PostAction::After { .. }) => self
+                .capture
+                .request(CapturePriority::VerificationOrContinuation),
+            Some(PostAction::Verified(_)) => {}
         }
-        let due = self.capture.due_at(Instant::now())?;
-        (due < current.deadline?).then_some(due)
+        let due = self.capture.due_at(now)?;
+        (due < limit).then_some(due)
     }
 
     pub(super) fn request_frame(&mut self) {

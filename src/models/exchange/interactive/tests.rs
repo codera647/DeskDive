@@ -1412,6 +1412,103 @@ async fn local_capture_keeps_fifteen_slots_under_one_upload_per_second() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn post_action_after_wait_keeps_demanding_frames_after_a_missed_capture() {
+    for max_fps in [Some(1), None] {
+        let now = Instant::now();
+        let mut state = snapshot();
+        state.deadline = Some(now + Duration::from_secs(5));
+        let exchange = state.response.exchange;
+        let surface = state.surface;
+        let active = state.response.clone();
+        let (_tx, owner) =
+            ExchangeContext::open(state, || None, || ExchangeContext::current().unwrap());
+        let mut session = Session {
+            owner: Some(owner),
+            surface: Some(surface),
+            active: Some(active),
+            capabilities: InteractiveCapabilities {
+                vision: true,
+                image_prerequisite: Some(crate::models::ImagePrerequisite::None),
+                max_fps,
+                ..Default::default()
+            },
+            pacer: max_fps.map_or_else(FramePacer::default, FramePacer::new),
+            visual: Some(VisualWait {
+                command_id: "c".into(),
+                target: PostAction::After {
+                    before: Some(1),
+                    completed: now,
+                },
+                deadline: now + Duration::from_secs(1),
+                step: None,
+                pending: None,
+                read_only: None,
+                expected: None,
+                offered: None,
+                answer: None,
+            }),
+            ..Default::default()
+        };
+        session
+            .capture
+            .kick(CapturePriority::VerificationOrContinuation);
+        let first = ExchangeContext::with_frame_demand(true, async {
+            let due = session.demand_at().unwrap();
+            tokio::time::sleep_until(due).await;
+            session.request_frame();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(first, Err(exchange), "max_fps={max_fps:?}");
+        let first_at = Instant::now();
+
+        // Simulate a dropped or failed demanded frame capture (no observation delivered).
+        let retry_due =
+            ExchangeContext::with_frame_demand(true, async { session.demand_at() }).await;
+        let retry_due = retry_due
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected retry demand for max_fps={max_fps:?}"));
+        assert!(retry_due >= first_at + Duration::from_nanos(66_666_667));
+        assert!(retry_due < now + Duration::from_secs(1));
+        let second = ExchangeContext::with_frame_demand(true, async {
+            tokio::time::sleep_until(retry_due).await;
+            session.request_frame();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(second, Err(exchange), "max_fps={max_fps:?}");
+
+        // Once an accepted post-action observation is queued, stop demanding.
+        let mut frame = observation(2, 1);
+        frame.captured_at = now;
+        session.queue_frame(frame, 1);
+        assert_eq!(
+            ExchangeContext::with_frame_demand(true, async { session.demand_at() }).await,
+            Ok(None)
+        );
+        session.latest = None;
+
+        // PostAction::Verified does not demand captures.
+        session.visual.as_mut().unwrap().target = PostAction::Verified(2);
+        assert_eq!(
+            ExchangeContext::with_frame_demand(true, async { session.demand_at() }).await,
+            Ok(None)
+        );
+
+        // Once the visual wait deadline passes, stop demanding.
+        session.visual.as_mut().unwrap().target = PostAction::After {
+            before: Some(1),
+            completed: now,
+        };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            ExchangeContext::with_frame_demand(true, async { session.demand_at() }).await,
+            Ok(None)
+        );
+    }
+}
+
 #[tokio::test]
 async fn same_wire_id_after_rotation_cannot_consume_a_receipt_from_the_old_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
