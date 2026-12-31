@@ -198,6 +198,11 @@ impl ControlValidation {
             (1..=MAX_WORKFLOW_STEPS).contains(&len),
             "Expected 1 to 12 workflow steps",
         )?;
+        if !workflow.checkpoints.is_empty() && len == 1 {
+            return Err(ControlError::InvalidRequest(
+                "Checkpoints must reference steps before the final step (a 1-step workflow cannot have checkpoints)".into(),
+            ));
+        }
         let mut previous = 0;
         require(
             workflow.checkpoints.len() <= MAX_WORKFLOW_CHECKPOINTS
@@ -206,7 +211,7 @@ impl ControlValidation {
                     previous = ordinal;
                     valid
                 }),
-            "Expected up to three increasing intermediate checkpoint ordinals",
+            "Expected up to three strictly increasing checkpoint ordinals before the final step (1..step_count)",
         )?;
 
         let mut wait = 0;

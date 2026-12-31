@@ -1357,3 +1357,57 @@ fn workflow_bounds_do_not_change_legacy_block_limits() {
         );
     }
 }
+
+#[test]
+fn workflow_checkpoint_errors_explain_before_final_step_rule() {
+    let err = ControlValidation::workflow(&Workflow {
+        steps: vec![move_step()],
+        checkpoints: vec![1],
+    })
+    .unwrap_err();
+    match err {
+        ControlError::InvalidRequest(msg) => {
+            assert!(
+                msg.contains("1-step") && msg.contains("before the final step"),
+                "{msg}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err = ControlValidation::workflow(&Workflow {
+        steps: vec![move_step(); 2],
+        checkpoints: vec![2],
+    })
+    .unwrap_err();
+    match err {
+        ControlError::InvalidRequest(msg) => {
+            assert!(msg.contains("before the final step"), "{msg}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    for checkpoints in [vec![2, 1], vec![1, 1], vec![0], vec![1, 2, 3, 4]] {
+        assert!(
+            ControlValidation::workflow(&Workflow {
+                steps: vec![move_step(); 5],
+                checkpoints,
+            })
+            .is_err()
+        );
+    }
+    assert!(
+        ControlValidation::workflow(&Workflow {
+            steps: vec![move_step()],
+            checkpoints: vec![],
+        })
+        .is_ok()
+    );
+    assert!(
+        ControlValidation::workflow(&Workflow {
+            steps: vec![move_step(); 4],
+            checkpoints: vec![1, 2, 3],
+        })
+        .is_ok()
+    );
+}
